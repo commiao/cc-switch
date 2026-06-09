@@ -2,8 +2,9 @@
 //!
 //! Shared by WebDAV, S3, and future transports. Artifact set: `db.sql` + `skills.zip`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
+use std::path::Path;
 use std::process::Command;
 
 use chrono::Utc;
@@ -15,8 +16,11 @@ use crate::error::AppError;
 
 // Re-export archive functions for use by transport layers.
 pub(crate) use super::webdav_sync::archive::{
-    backup_current_skills, restore_skills_from_backup, restore_skills_zip, zip_skills_ssot,
+    backup_current_skills, is_safe_archive_dir, read_restored_skill_path_map,
+    remove_restored_skill_path_map, restore_skills_from_backup, restore_skills_zip,
+    zip_skills_for_sync,
 };
+use super::skill::SkillService;
 
 // ─── Protocol constants ──────────────────────────────────────
 
@@ -119,7 +123,7 @@ pub(crate) fn build_local_snapshot(
         )
     })?;
     let skills_zip_path = tmp.path().join(REMOTE_SKILLS_ZIP);
-    zip_skills_ssot(&skills_zip_path)?;
+    zip_skills_for_sync(db, &skills_zip_path)?;
     let skills_zip = fs::read(&skills_zip_path).map_err(|e| AppError::io(&skills_zip_path, e))?;
 
     // Build artifact map and compute hashes
@@ -334,6 +338,64 @@ pub(crate) fn apply_snapshot(
             ));
         }
         return Err(db_err);
+    }
+    if let Err(err) = normalize_restored_skill_directories(db) {
+        log::warn!("[Sync] Failed to normalize restored skill directories: {err}");
+    }
+
+    Ok(())
+}
+
+fn normalize_restored_skill_directories(db: &crate::database::Database) -> Result<(), AppError> {
+    let ssot = SkillService::get_ssot_dir().map_err(|e| {
+        localized(
+            "sync.skills_ssot_dir_failed",
+            format!("获取 Skills SSOT 目录失败: {e}"),
+            format!("Failed to resolve Skills SSOT directory: {e}"),
+        )
+    })?;
+    let mut normalized_ids = HashSet::new();
+
+    if let Some(path_map) = read_restored_skill_path_map(&ssot)? {
+        for entry in path_map.skills {
+            if !Path::new(&entry.original_directory).is_absolute()
+                || !is_safe_archive_dir(&entry.archive_directory)
+            {
+                continue;
+            }
+            if !ssot.join(&entry.archive_directory).join("SKILL.md").is_file() {
+                continue;
+            }
+            if let Some(mut skill) = db.get_installed_skill(&entry.id)? {
+                if skill.directory == entry.original_directory {
+                    skill.directory = entry.archive_directory;
+                    db.save_skill(&skill)?;
+                    normalized_ids.insert(skill.id);
+                }
+            }
+        }
+        remove_restored_skill_path_map(&ssot);
+    }
+
+    // Backward-compatible fallback for archives that contain copied external
+    // skills but predate the path map metadata.
+    for mut skill in db.get_all_installed_skills()?.into_values() {
+        if normalized_ids.contains(&skill.id) || !Path::new(&skill.directory).is_absolute() {
+            continue;
+        }
+        let Some(candidate) = Path::new(&skill.directory)
+            .file_name()
+            .map(|name| name.to_string_lossy().replace('\\', "/"))
+        else {
+            continue;
+        };
+        if !is_safe_archive_dir(&candidate) {
+            continue;
+        }
+        if ssot.join(&candidate).join("SKILL.md").is_file() {
+            skill.directory = candidate;
+            db.save_skill(&skill)?;
+        }
     }
 
     Ok(())

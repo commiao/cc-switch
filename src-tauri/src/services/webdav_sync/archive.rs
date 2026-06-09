@@ -1,8 +1,9 @@
 use std::collections::HashSet;
 use std::fs;
 use std::io::{Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
+use serde::{Deserialize, Serialize};
 use tempfile::{tempdir, TempDir};
 use zip::write::SimpleFileOptions;
 use zip::DateTime;
@@ -16,6 +17,8 @@ use crate::services::sync_protocol::{
 
 /// Maximum number of entries allowed in a zip archive.
 const MAX_EXTRACT_ENTRIES: usize = 10_000;
+pub(crate) const SKILL_SYNC_METADATA_DIR: &str = ".cc-switch-sync";
+pub(crate) const SKILL_PATH_MAP_FILE: &str = "skill-path-map.json";
 
 pub(crate) struct SkillsBackup {
     _tmp: TempDir,
@@ -24,7 +27,29 @@ pub(crate) struct SkillsBackup {
     existed: bool,
 }
 
-pub(crate) fn zip_skills_ssot(dest_path: &Path) -> Result<(), AppError> {
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SyncedSkillPath {
+    pub(crate) id: String,
+    pub(crate) original_directory: String,
+    pub(crate) archive_directory: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SkillPathMap {
+    #[serde(default)]
+    pub(crate) skills: Vec<SyncedSkillPath>,
+}
+
+pub(crate) fn skill_path_map_path(ssot: &Path) -> PathBuf {
+    ssot.join(SKILL_SYNC_METADATA_DIR).join(SKILL_PATH_MAP_FILE)
+}
+
+pub(crate) fn zip_skills_for_sync(
+    db: &crate::database::Database,
+    dest_path: &Path,
+) -> Result<(), AppError> {
     let source = SkillService::get_ssot_dir().map_err(|e| {
         localized(
             "webdav.sync.skills_ssot_dir_failed",
@@ -32,8 +57,85 @@ pub(crate) fn zip_skills_ssot(dest_path: &Path) -> Result<(), AppError> {
             format!("Failed to resolve Skills SSOT directory: {e}"),
         )
     })?;
+
     if let Some(parent) = dest_path.parent() {
         fs::create_dir_all(parent).map_err(|e| AppError::io(parent, e))?;
+    }
+
+    let tmp = tempdir().map_err(|e| {
+        io_context_localized(
+            "webdav.sync.skills_overlay_tmpdir_failed",
+            "创建 skills 打包临时目录失败",
+            "Failed to create temporary directory for skills packaging",
+            e,
+        )
+    })?;
+    let overlay = tmp.path().join("skills-overlay");
+    if source.exists() {
+        copy_dir_recursive(&source, &overlay)?;
+    } else {
+        fs::create_dir_all(&overlay).map_err(|e| AppError::io(&overlay, e))?;
+    }
+    let _ = fs::remove_dir_all(overlay.join(SKILL_SYNC_METADATA_DIR));
+
+    let canonical_ssot = fs::canonicalize(&source).ok();
+    let mut used_archive_dirs = collect_archive_dir_names(&overlay)?;
+    let mut path_map = SkillPathMap::default();
+    let skills = db.get_all_installed_skills()?;
+
+    for skill in skills.values() {
+        let source_dir = Path::new(&skill.directory);
+        if !source_dir.is_absolute() {
+            continue;
+        }
+        let skill_md = source_dir.join("SKILL.md");
+        if !skill_md.is_file() {
+            log::warn!(
+                "[Sync] Skipping registered external skill without SKILL.md: {}",
+                source_dir.display()
+            );
+            continue;
+        }
+
+        if let (Some(canonical_ssot), Ok(canonical_skill)) =
+            (canonical_ssot.as_ref(), fs::canonicalize(source_dir))
+        {
+            if canonical_skill.starts_with(canonical_ssot) {
+                if let Ok(rel) = canonical_skill.strip_prefix(canonical_ssot) {
+                    let archive_directory = rel.to_string_lossy().replace('\\', "/");
+                    if is_safe_archive_dir(&archive_directory)
+                        && overlay.join(&archive_directory).join("SKILL.md").is_file()
+                    {
+                        path_map.skills.push(SyncedSkillPath {
+                            id: skill.id.clone(),
+                            original_directory: skill.directory.clone(),
+                            archive_directory,
+                        });
+                    }
+                }
+                continue;
+            }
+        }
+
+        let archive_directory =
+            unique_archive_directory(skill, source_dir, &mut used_archive_dirs);
+        let dest_dir = overlay.join(&archive_directory);
+        copy_dir_recursive(source_dir, &dest_dir)?;
+        path_map.skills.push(SyncedSkillPath {
+            id: skill.id.clone(),
+            original_directory: skill.directory.clone(),
+            archive_directory,
+        });
+    }
+
+    if !path_map.skills.is_empty() {
+        let metadata_path = skill_path_map_path(&overlay);
+        if let Some(parent) = metadata_path.parent() {
+            fs::create_dir_all(parent).map_err(|e| AppError::io(parent, e))?;
+        }
+        let metadata = serde_json::to_vec_pretty(&path_map)
+            .map_err(|e| AppError::JsonSerialize { source: e })?;
+        fs::write(&metadata_path, metadata).map_err(|e| AppError::io(&metadata_path, e))?;
     }
 
     let file = fs::File::create(dest_path).map_err(|e| AppError::io(dest_path, e))?;
@@ -42,18 +144,16 @@ pub(crate) fn zip_skills_ssot(dest_path: &Path) -> Result<(), AppError> {
         .compression_method(zip::CompressionMethod::Deflated)
         .last_modified_time(DateTime::default());
 
-    if source.exists() {
-        let canonical_root = fs::canonicalize(&source).unwrap_or_else(|_| source.clone());
-        let mut visited = HashSet::new();
-        mark_visited_dir(&canonical_root, &mut visited)?;
-        zip_dir_recursive(
-            &canonical_root,
-            &canonical_root,
-            &mut writer,
-            options,
-            &mut visited,
-        )?;
-    }
+    let canonical_root = fs::canonicalize(&overlay).unwrap_or_else(|_| overlay.clone());
+    let mut visited = HashSet::new();
+    mark_visited_dir(&canonical_root, &mut visited)?;
+    zip_dir_recursive(
+        &canonical_root,
+        &canonical_root,
+        &mut writer,
+        options,
+        &mut visited,
+    )?;
 
     writer.finish().map_err(|e| {
         localized(
@@ -63,6 +163,22 @@ pub(crate) fn zip_skills_ssot(dest_path: &Path) -> Result<(), AppError> {
         )
     })?;
     Ok(())
+}
+
+pub(crate) fn read_restored_skill_path_map(ssot: &Path) -> Result<Option<SkillPathMap>, AppError> {
+    let path = skill_path_map_path(ssot);
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let raw = fs::read(&path).map_err(|e| AppError::io(&path, e))?;
+    let map: SkillPathMap = serde_json::from_slice(&raw).map_err(|e| AppError::json(&path, e))?;
+    Ok(Some(map))
+}
+
+pub(crate) fn remove_restored_skill_path_map(ssot: &Path) {
+    let metadata_dir = ssot.join(SKILL_SYNC_METADATA_DIR);
+    let _ = fs::remove_file(metadata_dir.join(SKILL_PATH_MAP_FILE));
+    let _ = fs::remove_dir(&metadata_dir);
 }
 
 pub(crate) fn restore_skills_zip(raw: &[u8]) -> Result<(), AppError> {
@@ -222,7 +338,7 @@ fn zip_dir_recursive(
         let name = entry.file_name();
         let name_str = name.to_string_lossy();
 
-        if name_str.starts_with('.') {
+        if name_str.starts_with('.') && name_str != SKILL_SYNC_METADATA_DIR {
             continue;
         }
 
@@ -290,6 +406,93 @@ fn zip_dir_recursive(
         }
     }
     Ok(())
+}
+
+fn collect_archive_dir_names(root: &Path) -> Result<HashSet<String>, AppError> {
+    let mut names = HashSet::new();
+    if !root.exists() {
+        return Ok(names);
+    }
+    for entry in fs::read_dir(root).map_err(|e| AppError::io(root, e))? {
+        let entry = entry.map_err(|e| AppError::io(root, e))?;
+        if entry.path().is_dir() {
+            names.insert(entry.file_name().to_string_lossy().to_lowercase());
+        }
+    }
+    Ok(names)
+}
+
+fn unique_archive_directory(
+    skill: &crate::app_config::InstalledSkill,
+    source_dir: &Path,
+    used: &mut HashSet<String>,
+) -> String {
+    let mut candidate = sanitize_archive_dir_name(&skill.directory)
+        .or_else(|| sanitize_archive_dir_name(&skill.name))
+        .or_else(|| {
+            source_dir
+                .file_name()
+                .and_then(|name| sanitize_archive_dir_name(&name.to_string_lossy()))
+        })
+        .unwrap_or_else(|| "skill".to_string());
+
+    if used.insert(candidate.to_lowercase()) {
+        return candidate;
+    }
+
+    let suffix = short_stable_suffix(&format!("{}:{}", skill.id, skill.directory));
+    candidate = format!("{candidate}-{suffix}");
+    if used.insert(candidate.to_lowercase()) {
+        return candidate;
+    }
+
+    let mut counter = 2;
+    loop {
+        let next = format!("{candidate}-{counter}");
+        if used.insert(next.to_lowercase()) {
+            return next;
+        }
+        counter += 1;
+    }
+}
+
+fn sanitize_archive_dir_name(raw: &str) -> Option<String> {
+    let last_segment = Path::new(raw)
+        .file_name()
+        .map(|value| value.to_string_lossy().to_string())
+        .unwrap_or_else(|| raw.to_string());
+    let mut out = String::new();
+    for ch in last_segment.chars() {
+        if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.') {
+            out.push(ch);
+        } else if ch.is_whitespace() {
+            out.push('-');
+        }
+    }
+    let trimmed = out.trim_matches(['.', '-', '_']).to_string();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed)
+    }
+}
+
+pub(crate) fn is_safe_archive_dir(raw: &str) -> bool {
+    let path = Path::new(raw);
+    if raw.is_empty() || path.is_absolute() {
+        return false;
+    }
+    path.components().all(|component| {
+        matches!(component, Component::Normal(name) if !name.to_string_lossy().starts_with('.'))
+    })
+}
+
+fn short_stable_suffix(raw: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(raw.as_bytes());
+    let hash = format!("{:x}", hasher.finalize());
+    hash[..8].to_string()
 }
 
 fn copy_dir_recursive(src: &Path, dest: &Path) -> Result<(), AppError> {
@@ -368,7 +571,11 @@ fn copy_entry_with_total_limit<R: Read, W: Write>(
 
 #[cfg(test)]
 mod tests {
-    use super::{copy_entry_with_total_limit, mark_visited_dir};
+    use super::{
+        copy_entry_with_total_limit, is_safe_archive_dir, mark_visited_dir,
+        sanitize_archive_dir_name, unique_archive_directory, SKILL_SYNC_METADATA_DIR,
+    };
+    use crate::app_config::{InstalledSkill, SkillApps};
     use std::collections::HashSet;
     use std::io::Cursor;
     use std::path::Path;
@@ -408,5 +615,68 @@ mod tests {
             0,
             "should not write when the first chunk exceeds limit"
         );
+    }
+
+    #[test]
+    fn safe_archive_dir_rejects_absolute_parent_and_hidden_paths() {
+        assert!(is_safe_archive_dir("calendar"));
+        assert!(is_safe_archive_dir("openclaw/calendar"));
+        assert!(!is_safe_archive_dir("/home/admin/clawd/skills/calendar"));
+        assert!(!is_safe_archive_dir("../calendar"));
+        assert!(!is_safe_archive_dir(".hidden"));
+        assert!(!is_safe_archive_dir("calendar/../task"));
+        assert!(!is_safe_archive_dir(""));
+    }
+
+    #[test]
+    fn sanitize_archive_dir_name_uses_last_path_segment() {
+        assert_eq!(
+            sanitize_archive_dir_name("/home/admin/clawd/skills/calendar").as_deref(),
+            Some("calendar")
+        );
+        assert_eq!(
+            sanitize_archive_dir_name("My Skill!").as_deref(),
+            Some("My-Skill")
+        );
+        assert_eq!(sanitize_archive_dir_name("...").as_deref(), None);
+    }
+
+    #[test]
+    fn unique_archive_directory_adds_stable_suffix_on_collision() {
+        let skill = InstalledSkill {
+            id: "local:/home/admin/clawd/skills/calendar".to_string(),
+            name: "Calendar".to_string(),
+            description: None,
+            directory: "/home/admin/clawd/skills/calendar".to_string(),
+            repo_owner: None,
+            repo_name: None,
+            repo_branch: None,
+            readme_url: None,
+            apps: SkillApps::default(),
+            installed_at: 0,
+            content_hash: None,
+            updated_at: 0,
+        };
+        let mut used = HashSet::from(["calendar".to_string()]);
+
+        let first = unique_archive_directory(
+            &skill,
+            Path::new("/home/admin/clawd/skills/calendar"),
+            &mut used,
+        );
+        let second = unique_archive_directory(
+            &skill,
+            Path::new("/home/admin/clawd/skills/calendar"),
+            &mut used,
+        );
+
+        assert!(first.starts_with("calendar-"));
+        assert_ne!(first, "calendar");
+        assert_ne!(second, first);
+    }
+
+    #[test]
+    fn metadata_dir_is_the_only_hidden_directory_allowed_in_zip() {
+        assert_eq!(SKILL_SYNC_METADATA_DIR, ".cc-switch-sync");
     }
 }
